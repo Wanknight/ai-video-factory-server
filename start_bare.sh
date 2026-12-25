@@ -12,7 +12,7 @@
 #   VF_SKIP_PIP=1|0                (default: 0; skips incremental pip install check)
 #   VF_RUNTIME_NAME=vf-runtime     (persistent container name on host)
 #   VF_BASE_IMAGE=docker.io/library/asllm:...
-#   VF_GPU_FLAG="--gpus all"       (override if your nerdctl/runtime uses a custom GPU flag)
+#   VF_GPU_FLAG="--privileged"     (verified on Zhenwu 810E /dev/alixpu_ppu0..15)
 #   VF_PORT=8000
 set -euo pipefail
 
@@ -26,7 +26,7 @@ PORT="${VF_PORT:-8000}"
 PROFILE="${VF_POOL_PROFILE:-}"
 START_WORKERS="${VF_START_WORKERS:-1}"
 SKIP_PIP="${VF_SKIP_PIP:-0}"
-GPU_FLAG="${VF_GPU_FLAG:---gpus all}"
+GPU_FLAG="${VF_GPU_FLAG:---privileged}"
 INSIDE_MODE="${VF_INSIDE_CONTAINER:-0}"
 
 RUN_DIR="${WORKSPACE_DIR}/run"
@@ -84,6 +84,7 @@ if ! in_container; then
     -e "VF_PORT=${PORT}"
     -e "VF_START_WORKERS=${START_WORKERS}"
     -e "VF_SKIP_PIP=${SKIP_PIP}"
+    -e "VF_PYDEPS_DIR=${VF_PYDEPS_DIR:-}"
     -e "REDIS_URL=${REDIS_URL:-redis://127.0.0.1:6379/0}"
     -e "VF_API_TOKEN=${VF_API_TOKEN:-}"
     -e "VF_API_TOKENS=${VF_API_TOKENS:-}"
@@ -210,6 +211,13 @@ if [[ -n "${PROFILE}" ]]; then
   export VF_POOL_PROFILE="${PROFILE}"
 fi
 export PYTHONPATH="${APP_DIR}:${PYTHONPATH:-}"
+if [[ -n "${VF_PYDEPS_DIR:-}" && -d "${VF_PYDEPS_DIR}" ]]; then
+  export PYTHONPATH="${PYTHONPATH}:${VF_PYDEPS_DIR}"
+elif [[ -d "/bmcp/pydeps" ]]; then
+  export PYTHONPATH="${PYTHONPATH}:/bmcp/pydeps"
+elif [[ -d "${APP_DIR}/pydeps" ]]; then
+  export PYTHONPATH="${PYTHONPATH}:${APP_DIR}/pydeps"
+fi
 
 nohup python3 -m uvicorn gateway.main:app --host 0.0.0.0 --port "${PORT}" \
   >"${LOG_DIR}/gateway.log" 2>&1 </dev/null &
