@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime artifacts & secrets
+*.log
+*.pid
+.env
+.env.*
+tokens.json
+tokens.yaml
+*.crt
+*.key
+
+# Test/workspace outputs
+workspace/
+mock_media/
+*.mp4
+*.wav
+*.tmp
+*.part

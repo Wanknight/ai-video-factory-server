@@ -1,0 +1,6 @@
+# Ensure Linux deployment scripts always keep LF line endings on checkout.
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.conf.example text eol=lf

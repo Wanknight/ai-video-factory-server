@@ -1,0 +1,255 @@
+"""Configuration loader with environment variable overrides for the Video Factory gateway."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import yaml
+
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "pool_config.yaml"
+
+
+@dataclass
+class PoolConfig:
+    name: str
+    description: str
+    worker_script: str
+    task_types: List[str]
+    default_model_id: str
+    model_rev: str
+    model_path: str
+
+
+@dataclass
+class CardAssignment:
+    gpu_id: int
+    pool: str
+
+
+@dataclass
+class ModelRoute:
+    pool: str
+    model_id: str
+
+
+@dataclass
+class TokenEntry:
+    user: str
+    role: str = "user"  # "admin" | "user"
+    allowed_projects: Optional[List[str]] = None  # None or ["*"] => all projects
+
+
+@dataclass
+class Settings:
+    config_path: Path
+    active_profile: str
+    host: str
+    port: int
+    redis_url: str
+    workspace_dir: Path
+    models_dir: Path
+    max_upload_bytes: int
+    heartbeat_ttl_sec: int
+    heartbeat_reaper_interval_sec: int
+    public_base_url: str
+    trusted_proxies: List[str]
+    priorities: List[str]
+    pools: Dict[str, PoolConfig]
+    model_routes: Dict[str, ModelRoute]
+    cards: List[CardAssignment]
+    default_window_hours: int
+    alert_disk_free_gb_min: float
+    alert_queue_depth_max: int
+    tokens: Dict[str, TokenEntry] = field(default_factory=dict)
+
+    @property
+    def auth_enabled(self) -> bool:
+        return bool(self.tokens)
+
+    @property
+    def assets_dir(self) -> Path:
+        return self.workspace_dir / "assets"
+
+    @property
+    def cache_index_dir(self) -> Path:
+        return self.workspace_dir / "cache_index"
+
+    @property
+    def projects_dir(self) -> Path:
+        return self.workspace_dir / "projects"
+
+    @property
+    def audit_dir(self) -> Path:
+        return self.workspace_dir / "audit"
+
+    @property
+    def audit_log_path(self) -> Path:
+        return self.audit_dir / "tasks.jsonl"
+
+    def ensure_dirs(self) -> None:
+        for path in (
+            self.workspace_dir,
+            self.assets_dir,
+            self.assets_dir / ".tmp",
+            self.cache_index_dir,
+            self.projects_dir,
+            self.audit_dir,
+        ):
+            path.mkdir(parents=True, exist_ok=True)
+
+    def build_asset_url(self, asset_id: str) -> str:
+        rel = f"/v1/assets/{asset_id}"
+        if self.public_base_url:
+            return f"{self.public_base_url.rstrip('/')}{rel}"
+        return rel
+
+    def card_pool_map(self) -> Dict[int, str]:
+        return {c.gpu_id: c.pool for c in self.cards}
+
+    def pool_names(self) -> List[str]:
+        return list(self.pools.keys())
+
+    def resolve_route(self, task_type: str, model_id: Optional[str] = None) -> Tuple[str, str, str]:
+        """Resolve (pool_name, canonical_model_id, model_rev) for a submitted task.
+
+        Checks `model_id` first (exact and case-insensitive) so cross-model sweeps route
+        each variant to its matching pool queue; falls back to `task_type` matching.
+        """
+        task_type_norm = (task_type or "").strip().lower()
+        model_norm = (model_id or "").strip()
+
+        if model_norm:
+            route = self.model_routes.get(model_norm) or self.model_routes.get(model_norm.lower())
+            if route is not None:
+                pool_cfg = self.pools[route.pool]
+                return route.pool, route.model_id, pool_cfg.model_rev
+            if model_norm in self.pools:
+                pool_cfg = self.pools[model_norm]
+                return pool_cfg.name, pool_cfg.default_model_id, pool_cfg.model_rev
+            raise ValueError(f"Unknown model_id '{model_id}' for task_type '{task_type}'")
+
+        for pool_name, pool_cfg in self.pools.items():
+            if task_type_norm in {t.lower() for t in pool_cfg.task_types}:
+                return pool_name, pool_cfg.default_model_id, pool_cfg.model_rev
+
+        raise ValueError(f"Cannot resolve target pool for task_type='{task_type}', model_id='{model_id}'")
+
+
+def _parse_tokens_env() -> Dict[str, TokenEntry]:
+    tokens: Dict[str, TokenEntry] = {}
+
+    single_token = os.getenv("VF_API_TOKEN", "").strip()
+    if single_token:
+        tokens[single_token] = TokenEntry(user="default", role="admin", allowed_projects=None)
+
+    raw_multi = os.getenv("VF_API_TOKENS", "").strip()
+    if not raw_multi:
+        return tokens
+
+    data: Any
+    candidate_path = Path(raw_multi)
+    if candidate_path.exists() and candidate_path.is_file():
+        text = candidate_path.read_text(encoding="utf-8")
+        if candidate_path.suffix.lower() in {".yaml", ".yml"}:
+            data = yaml.safe_load(text) or {}
+        else:
+            data = json.loads(text)
+    else:
+        data = json.loads(raw_multi)
+
+    if not isinstance(data, dict):
+        raise ValueError("VF_API_TOKENS must be a JSON/YAML mapping of token -> metadata")
+
+    for tok, meta in data.items():
+        if not tok:
+            continue
+        if isinstance(meta, str):
+            tokens[tok] = TokenEntry(user=meta, role="user", allowed_projects=None)
+        elif isinstance(meta, dict):
+            allowed = meta.get("allowed_projects")
+            if allowed == "*" or allowed is None:
+                allowed_list: Optional[List[str]] = None
+            elif isinstance(allowed, list):
+                allowed_list = [str(p) for p in allowed]
+            else:
+                allowed_list = [str(allowed)]
+            tokens[tok] = TokenEntry(
+                user=str(meta.get("user") or "user"),
+                role=str(meta.get("role") or "user"),
+                allowed_projects=allowed_list,
+            )
+    return tokens
+
+
+def load_settings(config_path: Optional[str | Path] = None) -> Settings:
+    path = Path(config_path or os.getenv("VF_CONFIG_PATH") or DEFAULT_CONFIG_PATH)
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+    server_cfg = raw.get("server", {})
+    redis_cfg = raw.get("redis", {})
+    paths_cfg = raw.get("paths", {})
+    mon_cfg = raw.get("monitoring", {})
+
+    active_profile = os.getenv("VF_POOL_PROFILE") or str(raw.get("active_profile", "arena"))
+    profiles = raw.get("profiles", {})
+    if active_profile not in profiles:
+        raise ValueError(f"Profile '{active_profile}' not found in {path}")
+
+    pools: Dict[str, PoolConfig] = {}
+    for name, p in (raw.get("pools") or {}).items():
+        pools[name] = PoolConfig(
+            name=name,
+            description=str(p.get("description", "")),
+            worker_script=str(p.get("worker_script", "")),
+            task_types=[str(x) for x in p.get("task_types", [])],
+            default_model_id=str(p.get("default_model_id", name)),
+            model_rev=str(p.get("model_rev", "v1")),
+            model_path=str(p.get("model_path", "")),
+        )
+
+    model_routes: Dict[str, ModelRoute] = {}
+    for alias, r in (raw.get("model_routes") or {}).items():
+        model_routes[str(alias)] = ModelRoute(pool=str(r["pool"]), model_id=str(r["model_id"]))
+        model_routes[str(alias).lower()] = ModelRoute(pool=str(r["pool"]), model_id=str(r["model_id"]))
+
+    cards = [
+        CardAssignment(gpu_id=int(item["gpu_id"]), pool=str(item["pool"]))
+        for item in profiles[active_profile].get("cards", [])
+    ]
+
+    max_upload_mb = int(os.getenv("VF_MAX_UPLOAD_MB") or server_cfg.get("max_upload_mb", 200))
+    trusted_raw = os.getenv("VF_TRUSTED_PROXIES")
+    if trusted_raw is None:
+        trusted_raw = str(server_cfg.get("trusted_proxies", ""))
+    trusted_proxies = [x.strip() for x in trusted_raw.split(",") if x.strip()]
+
+    settings = Settings(
+        config_path=path,
+        active_profile=active_profile,
+        host=os.getenv("VF_HOST") or str(server_cfg.get("host", "0.0.0.0")),
+        port=int(os.getenv("VF_PORT") or server_cfg.get("port", 8000)),
+        redis_url=os.getenv("REDIS_URL") or str(redis_cfg.get("url", "redis://127.0.0.1:6379/0")),
+        workspace_dir=Path(os.getenv("VF_WORKSPACE_DIR") or str(paths_cfg.get("workspace_dir", "/bmcp/workspace"))),
+        models_dir=Path(os.getenv("VF_MODELS_DIR") or str(paths_cfg.get("models_dir", "/bmcp/models"))),
+        max_upload_bytes=max_upload_mb * 1024 * 1024,
+        heartbeat_ttl_sec=int(os.getenv("VF_HEARTBEAT_TTL_SEC") or server_cfg.get("heartbeat_ttl_sec", 30)),
+        heartbeat_reaper_interval_sec=int(
+            os.getenv("VF_HEARTBEAT_REAPER_INTERVAL_SEC") or server_cfg.get("heartbeat_reaper_interval_sec", 10)
+        ),
+        public_base_url=(os.getenv("VF_PUBLIC_BASE_URL") or str(server_cfg.get("public_base_url", ""))).strip(),
+        trusted_proxies=trusted_proxies,
+        priorities=[str(p).upper() for p in raw.get("priorities", ["P0", "P1", "P2"])],
+        pools=pools,
+        model_routes=model_routes,
+        cards=cards,
+        default_window_hours=int(mon_cfg.get("default_window_hours", 24)),
+        alert_disk_free_gb_min=float(mon_cfg.get("alert_disk_free_gb_min", 100.0)),
+        alert_queue_depth_max=int(mon_cfg.get("alert_queue_depth_max", 200)),
+        tokens=_parse_tokens_env(),
+    )
+    settings.ensure_dirs()
+    return settings

@@ -1,0 +1,182 @@
+# 16-card Zhenwu 810E pool & routing configuration.
+# Switch `active_profile` between `arena` (default: 10+1+1:2:1:1) and `prod` (12:2:1:1).
+# Environment variables override runtime defaults (see gateway/config.py).
+
+active_profile: arena
+
+server:
+  host: "0.0.0.0"
+  port: 8000
+  max_upload_mb: 200
+  heartbeat_ttl_sec: 30
+  heartbeat_reaper_interval_sec: 10
+  # Optional public base URL for asset URLs behind a LAN relay/reverse proxy.
+  # Leave empty to return relative URLs like "/v1/assets/{asset_id}".
+  public_base_url: ""
+  # Comma-separated trusted proxy IPs for X-Forwarded-For / X-Forwarded-Proto.
+  trusted_proxies: ""
+
+redis:
+  url: "redis://127.0.0.1:6379/0"
+
+paths:
+  workspace_dir: "/bmcp/workspace"
+  models_dir: "/bmcp/models"
+
+# Priority order: strict P0 > P1 > P2 preemption with per-project Fair Round-Robin.
+priorities:
+  - P0
+  - P1
+  - P2
+
+# Logical pool definitions (video queues are split per model to avoid cross-model mismatch).
+pools:
+  video_wan22:
+    description: "Wan2.2-I2V-A14B-Diffusers (BF16, 4-step LoRA / 24-step refined)"
+    worker_script: "workers/worker_video_wan22.py"
+    task_types: ["video_i2v", "video_flf", "i2v", "flf"]
+    default_model_id: "wan22"
+    model_rev: "bf16-v1"
+    model_path: "/bmcp/models/Wan2.2-I2V-A14B-Diffusers"
+  video_ltx25:
+    description: "LTX-2.5 Distilled BF16 (native audio-video sync / multi-shot)"
+    worker_script: "workers/worker_video_ltx25.py"
+    task_types: ["video_i2v", "video_t2v", "i2v", "t2v"]
+    default_model_id: "ltx25"
+    model_rev: "distilled-bf16-v1"
+    model_path: "/bmcp/models/LTX-2.5"
+  video_h3:
+    description: "MiniMax H3-Base (multi-image ref, CPU-offload encoder or INT8)"
+    worker_script: "workers/worker_video_h3.py"
+    task_types: ["video_i2v", "video_ref", "i2v"]
+    default_model_id: "h3"
+    model_rev: "base-v1"
+    model_path: "/bmcp/models/MiniMax-H3"
+  edit:
+    description: "BiRefNet (MIT) cutout + Qwen-Image-Edit relighting/inpainting"
+    worker_script: "workers/worker_edit.py"
+    task_types: ["edit_image", "image_edit", "edit", "cutout_edit"]
+    default_model_id: "qwen-image-edit"
+    model_rev: "bf16-v1"
+    model_path: "/bmcp/models/Qwen-Image-Edit"
+  t2i:
+    description: "Qwen-Image pure text-to-image"
+    worker_script: "workers/worker_t2i.py"
+    task_types: ["gen_image", "t2i", "text_to_image"]
+    default_model_id: "qwen-image"
+    model_rev: "bf16-v1"
+    model_path: "/bmcp/models/Qwen-Image"
+  audio:
+    description: "Qwen3-TTS-12Hz-1.7B-CustomVoice + Qwen3-ASR-1.7B timestamps"
+    worker_script: "workers/worker_audio.py"
+    task_types: ["gen_audio", "tts_asr", "audio", "tts"]
+    default_model_id: "qwen3-tts-asr"
+    model_rev: "v1"
+    model_path: "/bmcp/models/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+
+# Model alias -> canonical pool & model_id mapping for API/sweep routing.
+model_routes:
+  wan22:
+    pool: video_wan22
+    model_id: wan22
+  "wan2.2":
+    pool: video_wan22
+    model_id: wan22
+  "Wan2.2-I2V-A14B-Diffusers":
+    pool: video_wan22
+    model_id: wan22
+  ltx25:
+    pool: video_ltx25
+    model_id: ltx25
+  "ltx-2.5":
+    pool: video_ltx25
+    model_id: ltx25
+  "LTX-2.5":
+    pool: video_ltx25
+    model_id: ltx25
+  h3:
+    pool: video_h3
+    model_id: h3
+  "minimax-h3":
+    pool: video_h3
+    model_id: h3
+  "MiniMax-H3":
+    pool: video_h3
+    model_id: h3
+  edit:
+    pool: edit
+    model_id: qwen-image-edit
+  "qwen-image-edit":
+    pool: edit
+    model_id: qwen-image-edit
+  "Qwen-Image-Edit":
+    pool: edit
+    model_id: qwen-image-edit
+  "birefnet+qwen-image-edit":
+    pool: edit
+    model_id: qwen-image-edit
+  t2i:
+    pool: t2i
+    model_id: qwen-image
+  "qwen-image":
+    pool: t2i
+    model_id: qwen-image
+  "Qwen-Image":
+    pool: t2i
+    model_id: qwen-image
+  audio:
+    pool: audio
+    model_id: qwen3-tts-asr
+  "qwen3-tts-asr":
+    pool: audio
+    model_id: qwen3-tts-asr
+  "Qwen3-TTS-12Hz-1.7B-CustomVoice":
+    pool: audio
+    model_id: qwen3-tts-asr
+
+# 16-card assignment profiles (hot-switchable by changing `active_profile` or VF_POOL_PROFILE).
+profiles:
+  arena:
+    description: "Three-model arena: 10 Wan2.2 + 1 LTX-2.5 + 1 MiniMax H3 + 2 Edit + 1 T2I + 1 Audio"
+    cards:
+      - { gpu_id: 0,  pool: video_wan22 }
+      - { gpu_id: 1,  pool: video_wan22 }
+      - { gpu_id: 2,  pool: video_wan22 }
+      - { gpu_id: 3,  pool: video_wan22 }
+      - { gpu_id: 4,  pool: video_wan22 }
+      - { gpu_id: 5,  pool: video_wan22 }
+      - { gpu_id: 6,  pool: video_wan22 }
+      - { gpu_id: 7,  pool: video_wan22 }
+      - { gpu_id: 8,  pool: video_wan22 }
+      - { gpu_id: 9,  pool: video_wan22 }
+      - { gpu_id: 10, pool: video_ltx25 }
+      - { gpu_id: 11, pool: video_h3 }
+      - { gpu_id: 12, pool: edit }
+      - { gpu_id: 13, pool: edit }
+      - { gpu_id: 14, pool: t2i }
+      - { gpu_id: 15, pool: audio }
+
+  prod:
+    description: "Production 12:2:1:1: 12 Wan2.2 + 2 Edit + 1 T2I + 1 Audio"
+    cards:
+      - { gpu_id: 0,  pool: video_wan22 }
+      - { gpu_id: 1,  pool: video_wan22 }
+      - { gpu_id: 2,  pool: video_wan22 }
+      - { gpu_id: 3,  pool: video_wan22 }
+      - { gpu_id: 4,  pool: video_wan22 }
+      - { gpu_id: 5,  pool: video_wan22 }
+      - { gpu_id: 6,  pool: video_wan22 }
+      - { gpu_id: 7,  pool: video_wan22 }
+      - { gpu_id: 8,  pool: video_wan22 }
+      - { gpu_id: 9,  pool: video_wan22 }
+      - { gpu_id: 10, pool: video_wan22 }
+      - { gpu_id: 11, pool: video_wan22 }
+      - { gpu_id: 12, pool: edit }
+      - { gpu_id: 13, pool: edit }
+      - { gpu_id: 14, pool: t2i }
+      - { gpu_id: 15, pool: audio }
+
+monitoring:
+  default_window_hours: 24
+  alert_disk_free_gb_min: 100.0
+  alert_queue_depth_max: 200

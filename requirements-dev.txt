@@ -1,0 +1,4 @@
+# Local development & Phase 1 test dependencies (NEVER installed into server Docker image).
+-r requirements.txt
+pytest>=8.0.0
+fakeredis[lua]>=2.23.0

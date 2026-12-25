@@ -1,0 +1,12 @@
+# Lightweight server glue dependencies ONLY.
+# RED LINE: Do NOT add torch, flash_attn, sglang, vllm, xformers, sageattention, or ltx-kernels.
+fastapi>=0.110.0,<1.0.0
+uvicorn>=0.29.0,<1.0.0
+redis>=5.0.0,<6.0.0
+python-multipart>=0.0.9
+httpx>=0.27.0,<1.0.0
+soundfile>=0.12.1
+imageio[ffmpeg]>=2.34.0
+Pillow>=10.0.0
+pyyaml>=6.0.1
+pydantic>=2.6.0,<3.0.0
