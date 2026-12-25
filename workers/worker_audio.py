@@ -40,6 +40,16 @@ def _build_mock_timestamps(text: str, duration_sec: float) -> Dict[str, Any]:
     return {"text": text.strip(), "duration_ms": int(round(duration_sec * 1000)), "words": words}
 
 
+def _unwrap_nested_model_dir(path: Path) -> Path:
+    """Handle downloaded archives with an extra identical subdir (e.g. X/X/config.json)."""
+    if (path / "config.json").exists():
+        return path
+    nested = path / path.name
+    if (nested / "config.json").exists():
+        return nested
+    return path
+
+
 class AudioWorker(BaseWorker):
     pool_name = "audio"
     default_model_id = "qwen3-tts-asr"
@@ -47,9 +57,11 @@ class AudioWorker(BaseWorker):
 
     def __init__(self, **kwargs: Any):
         super().__init__(**kwargs)
+        self.model_dir = _unwrap_nested_model_dir(self.model_dir)
         self.tts_model: Any = None
         self.asr_model: Any = None
-        self.asr_dir = Path(os.getenv("VF_ASR_MODEL_DIR") or (self.settings.models_dir / "Qwen3-ASR-1.7B"))
+        raw_asr_dir = Path(os.getenv("VF_ASR_MODEL_DIR") or (self.settings.models_dir / "Qwen3-ASR-1.7B"))
+        self.asr_dir = _unwrap_nested_model_dir(raw_asr_dir)
 
     def load_model(self) -> None:
         torch = _try_import_torch()

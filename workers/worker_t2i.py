@@ -32,7 +32,7 @@ class T2IWorker(BaseWorker):
 
         self.pipe = DiffusionPipeline.from_pretrained(
             str(self.model_dir),
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
         ).to("cuda")
 
     def validate_params(
@@ -74,15 +74,17 @@ class T2IWorker(BaseWorker):
 
         torch = _try_import_torch()
         generator = torch.Generator(device="cuda").manual_seed(seed)
-        out = self.pipe(
-            prompt=prompt,
-            negative_prompt=negative_prompt or None,
-            width=params["width"],
-            height=params["height"],
-            num_inference_steps=params["steps"],
-            guidance_scale=params["cfg"],
-            generator=generator,
-        )
+        call_kwargs: Dict[str, Any] = {
+            "prompt": prompt,
+            "width": params["width"],
+            "height": params["height"],
+            "num_inference_steps": params["steps"],
+            "generator": generator,
+        }
+        if negative_prompt:
+            call_kwargs["negative_prompt"] = negative_prompt
+            call_kwargs["true_cfg_scale"] = params["cfg"]
+        out = self.pipe(**call_kwargs)
         out.images[0].save(out_path, format="PNG")
         return InferenceResult(output_path=out_path, output_ext="png")
 

@@ -51,7 +51,7 @@ class EditWorker(BaseWorker):
         self.birefnet = AutoModelForImageSegmentation.from_pretrained(
             str(self.birefnet_dir),
             trust_remote_code=True,
-            torch_dtype=torch.bfloat16,
+            torch_dtype=torch.float32,
         ).to("cuda")
         self.birefnet.eval()
 
@@ -60,7 +60,7 @@ class EditWorker(BaseWorker):
 
         self.edit_pipe = DiffusionPipeline.from_pretrained(
             str(self.model_dir),
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
         ).to("cuda")
 
     def validate_params(
@@ -117,7 +117,9 @@ class EditWorker(BaseWorker):
                 transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
             ]
         )
-        tensor = tfm(image.convert("RGB")).unsqueeze(0).to("cuda", dtype=torch.bfloat16)
+        # Note: torchvision deform_conv2d does not implement BFloat16 deformable_im2col on ZW810E.
+        # Keep BiRefNet (~425MB) in FP32 for exact, crash-free matting.
+        tensor = tfm(image.convert("RGB")).unsqueeze(0).to("cuda", dtype=torch.float32)
         with torch.inference_mode():
             preds = self.birefnet(tensor)[-1].sigmoid().cpu().float()
         mask = transforms.ToPILImage()(preds[0].squeeze()).resize(orig_size, Image.Resampling.BILINEAR)
@@ -168,16 +170,18 @@ class EditWorker(BaseWorker):
             working_img = bg
 
         generator = torch.Generator(device="cuda").manual_seed(seed)
-        out = self.edit_pipe(
-            image=working_img,
-            prompt=prompt,
-            negative_prompt=negative_prompt or None,
-            num_inference_steps=params["steps"],
-            guidance_scale=params["cfg"],
-            width=params["width"],
-            height=params["height"],
-            generator=generator,
-        )
+        call_kwargs: Dict[str, Any] = {
+            "image": working_img,
+            "prompt": prompt,
+            "num_inference_steps": params["steps"],
+            "width": params["width"],
+            "height": params["height"],
+            "generator": generator,
+        }
+        if negative_prompt:
+            call_kwargs["negative_prompt"] = negative_prompt
+            call_kwargs["true_cfg_scale"] = params["cfg"]
+        out = self.edit_pipe(**call_kwargs)
         result_img = out.images[0]
         result_img.save(out_path, format="PNG")
         return InferenceResult(
