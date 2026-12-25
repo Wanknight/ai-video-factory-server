@@ -39,8 +39,11 @@ class Wan22Worker(BaseWorker):
             torch_dtype=torch.bfloat16,
         ).to("cuda")
 
+    def _lora_available(self) -> bool:
+        return bool(self.lora_path) and Path(self.lora_path).exists()
+
     def _configure_lora(self, mode: str, lora_strength: float) -> None:
-        if mode == "draft" and self.lora_path and Path(self.lora_path).exists():
+        if mode == "draft" and self._lora_available():
             if not self._lora_loaded:
                 self.pipe.load_lora_weights(self.lora_path, adapter_name="lightning")
                 self._lora_loaded = True
@@ -87,6 +90,14 @@ class Wan22Worker(BaseWorker):
 
         if not input_paths and not self.dry_run:
             raise ValueError("Wan2.2 I2V requires at least 1 input keyframe image (first_frame).")
+        # A 4-step draft is only meaningful with the Lightning LoRA; without it the base
+        # model at 4 steps / CFG 1.0 produces mush, so refuse instead of running it.
+        if mode == "draft" and not self.dry_run and not self._lora_available():
+            raise ValueError(
+                "Wan2.2 draft mode needs the LightX2V 4-step Lightning LoRA, but none is configured. "
+                "Set VF_WAN22_LORA_PATH to the LoRA directory (or use mode='final'). "
+                f"Currently VF_WAN22_LORA_PATH={self.lora_path!r}"
+            )
 
         return {
             "mode": mode,

@@ -1,8 +1,12 @@
 # 16-card Zhenwu 810E pool & routing configuration.
-# Switch `active_profile` between `arena` (default: 10+1+1:2:1:1) and `prod` (12:2:1:1).
+# Switch `active_profile` between `prod` (default: 12:2:1:1) and `arena`
+# (three-model comparison: 10+1+1:2:1:1). Override without editing this file via
+# VF_POOL_PROFILE=arena|prod.
 # Environment variables override runtime defaults (see gateway/config.py).
 
-active_profile: arena
+# `prod` is the shipped default: the arena profile puts one card each on the LTX-2.5
+# and MiniMax-H3 comparison workers, which have not been validated on real hardware yet.
+active_profile: prod
 
 server:
   host: "0.0.0.0"
@@ -23,7 +27,9 @@ paths:
   workspace_dir: "/bmcp/workspace"
   models_dir: "/bmcp/models"
 
-# Priority order: strict P0 > P1 > P2 preemption with per-project Fair Round-Robin.
+# Priority order: strict P0 > P1 > P2 dequeue order, with per-project Fair Round-Robin.
+# This is *dequeue priority*, not preemption: a task already running on a GPU is never
+# interrupted when a higher-priority task arrives; the newcomer simply goes out first.
 priorities:
   - P0
   - P1

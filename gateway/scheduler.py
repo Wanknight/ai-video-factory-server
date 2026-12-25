@@ -296,6 +296,12 @@ class FairScheduler:
         prio = priority.value
         now_ts = time.time()
 
+        # Validate every task's route before writing anything. Resolving inside the loop
+        # below used to let the tasks before a bad one get queued (and the batch
+        # registered) while the client only saw a 400, with no id to cancel them by.
+        for spec in tasks:
+            self.settings.resolve_route(spec["task_type"], spec.get("model_id"))
+
         task_ids: List[str] = []
         cache_hit_count = 0
         queued_count = 0

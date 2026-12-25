@@ -18,7 +18,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from postproc.contact_sheet import IMAGE_EXTS, VIDEO_EXTS, build_experiment_visuals
 
 from .auth import AuthPrincipal, authenticate_request, ensure_project_permission, extract_client_ip
-from .config import Settings, load_settings
+from .config import Settings, check_insecure_startup, load_settings
 from .dashboard import DASHBOARD_HTML
 from .metrics import compute_model_metrics, render_prometheus_metrics
 from .scheduler import FairScheduler
@@ -74,6 +74,11 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        # Runs when the gateway is actually served (uvicorn), not on a plain import, so
+        # importing this module for create_app() in tests never trips the guard.
+        refusal = check_insecure_startup(cfg)
+        if refusal is not None:
+            raise RuntimeError(refusal)
         task: Optional[asyncio.Task[None]] = None
         if enable_reaper:
             task = asyncio.create_task(_reaper_loop())

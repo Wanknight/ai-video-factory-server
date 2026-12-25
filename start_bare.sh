@@ -14,6 +14,9 @@
 #   VF_BASE_IMAGE=docker.io/library/asllm:...
 #   VF_GPU_FLAG="--privileged"     (verified on Zhenwu 810E /dev/alixpu_ppu0..15)
 #   VF_PORT=8000
+#   VF_API_TOKEN / VF_API_TOKENS   (auth; REQUIRED unless binding to loopback — see README)
+#   VF_ALLOW_INSECURE=1            (acknowledge starting without auth on a non-loopback address)
+#   VF_WAN22_LORA_PATH / VF_H3_EXEC_MODE / VF_BIREFNET_DIR   (model-path settings, forwarded to workers)
 set -euo pipefail
 
 APP_DIR="${VF_APP_DIR:-/bmcp/app}"
@@ -85,6 +88,8 @@ if ! in_container; then
   fi
 
   echo "[host 3/3] Starting services inside ${RUNTIME_NAME}..."
+  # VF_WAN22_LORA_PATH / VF_H3_EXEC_MODE / VF_BIREFNET_DIR are model-path settings read
+  # by the workers inside the container; they are forwarded so the host's values apply.
   EXEC_ENV=(
     -e "VF_INSIDE_CONTAINER=1"
     -e "VF_APP_DIR=${APP_DIR}"
@@ -99,6 +104,10 @@ if ! in_container; then
     -e "VF_API_TOKENS=${VF_API_TOKENS:-}"
     -e "VF_PUBLIC_BASE_URL=${VF_PUBLIC_BASE_URL:-}"
     -e "VF_TRUSTED_PROXIES=${VF_TRUSTED_PROXIES:-}"
+    -e "VF_ALLOW_INSECURE=${VF_ALLOW_INSECURE:-}"
+    -e "VF_WAN22_LORA_PATH=${VF_WAN22_LORA_PATH:-}"
+    -e "VF_H3_EXEC_MODE=${VF_H3_EXEC_MODE:-}"
+    -e "VF_BIREFNET_DIR=${VF_BIREFNET_DIR:-}"
   )
   if [[ -n "${PROFILE}" ]]; then
     EXEC_ENV+=(-e "VF_POOL_PROFILE=${PROFILE}")

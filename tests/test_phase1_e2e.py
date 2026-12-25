@@ -31,6 +31,10 @@ def _make_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_env: dict |
     monkeypatch.setenv("VF_WORKSPACE_DIR", str(tmp_path / "workspace"))
     monkeypatch.setenv("VF_MODELS_DIR", str(tmp_path / "models"))
     monkeypatch.setenv("VF_CONFIG_PATH", str(SERVER_DIR / "config" / "pool_config.yaml"))
+    # These end-to-end cases drive cross-model sweeps (wan22 + ltx25 + h3), which only
+    # have worker cards under the `arena` layout. Say so explicitly instead of depending
+    # on whichever profile the shipped config happens to default to.
+    monkeypatch.setenv("VF_POOL_PROFILE", "arena")
     monkeypatch.delenv("VF_API_TOKEN", raising=False)
     monkeypatch.delenv("VF_API_TOKENS", raising=False)
     monkeypatch.delenv("VF_PUBLIC_BASE_URL", raising=False)

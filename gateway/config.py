@@ -113,8 +113,27 @@ class Settings:
     def pool_names(self) -> List[str]:
         return list(self.pools.keys())
 
+    def pools_with_cards(self) -> set:
+        """Pools the active profile actually gives at least one card to."""
+        return {c.pool for c in self.cards}
+
     def resolve_route(self, task_type: str, model_id: Optional[str] = None) -> Tuple[str, str, str]:
         """Resolve (pool_name, canonical_model_id, model_rev) for a submitted task.
+
+        Raises ValueError when the active profile gives the target pool no card: such a
+        task could never be picked up and would sit in the queue forever.
+        """
+        pool, canonical_model_id, model_rev = self._resolve_route_by_config(task_type, model_id)
+        if pool not in self.pools_with_cards():
+            raise ValueError(
+                f"Model '{canonical_model_id}' routes to pool '{pool}', which has no card under the active "
+                f"profile '{self.active_profile}', so the task would never run. Switch layout with "
+                f"VF_POOL_PROFILE=<profile> (see config/pool_config.yaml) or drop this model."
+            )
+        return pool, canonical_model_id, model_rev
+
+    def _resolve_route_by_config(self, task_type: str, model_id: Optional[str] = None) -> Tuple[str, str, str]:
+        """Resolve (pool_name, canonical_model_id, model_rev) purely from configuration.
 
         Checks `model_id` first (exact and case-insensitive) so cross-model sweeps route
         each variant to its matching pool queue; falls back to `task_type` matching.
@@ -183,6 +202,40 @@ def _parse_tokens_env() -> Dict[str, TokenEntry]:
                 allowed_projects=allowed_list,
             )
     return tokens
+
+
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _is_truthy_env(value: Optional[str]) -> bool:
+    return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def check_insecure_startup(settings: Settings, *, allow_insecure: Optional[str] = None) -> Optional[str]:
+    """Refuse to expose an unauthenticated gateway on a non-loopback address.
+
+    With no API token configured every caller is an administrator. That is fine on a
+    developer's loopback interface and dangerous anywhere else. Returns a human-readable
+    reason when the startup must be refused, or ``None`` when it is acceptable.
+
+    ``allow_insecure`` defaults to the ``VF_ALLOW_INSECURE`` environment variable; only an
+    explicit truthy value opts in.
+    """
+    if settings.auth_enabled:
+        return None
+    host = (settings.host or "").strip().lower().strip("[]")
+    if host in _LOOPBACK_HOSTS:
+        return None
+    if allow_insecure is None:
+        allow_insecure = os.getenv("VF_ALLOW_INSECURE")
+    if _is_truthy_env(allow_insecure):
+        return None
+    return (
+        f"Refusing to start: no API token is configured and the gateway would bind to "
+        f"'{settings.host}', so everyone who can reach it would be an administrator. "
+        "Either set VF_API_TOKEN (or VF_API_TOKENS), or bind to loopback with VF_HOST=127.0.0.1, "
+        "or set VF_ALLOW_INSECURE=1 to accept an unauthenticated gateway on a trusted network."
+    )
 
 
 def load_settings(config_path: Optional[str | Path] = None) -> Settings:

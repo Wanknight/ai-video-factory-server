@@ -35,6 +35,7 @@ GATEWAY_ENV=(
   -e "VF_API_TOKENS=${VF_API_TOKENS:-}"
   -e "VF_PUBLIC_BASE_URL=${VF_PUBLIC_BASE_URL:-}"
   -e "VF_TRUSTED_PROXIES=${VF_TRUSTED_PROXIES:-}"
+  -e "VF_ALLOW_INSECURE=${VF_ALLOW_INSECURE:-}"
 )
 if [[ -n "${PROFILE}" ]]; then
   GATEWAY_ENV+=(-e "VF_POOL_PROFILE=${PROFILE}")
@@ -80,6 +81,9 @@ PY
     -e "VF_WORKSPACE_DIR=/bmcp/workspace" \
     -e "VF_MODELS_DIR=/bmcp/models" \
     -e "VF_CONFIG_PATH=/bmcp/app/config/pool_config.yaml" \
+    -e "VF_WAN22_LORA_PATH=${VF_WAN22_LORA_PATH:-}" \
+    -e "VF_H3_EXEC_MODE=${VF_H3_EXEC_MODE:-}" \
+    -e "VF_BIREFNET_DIR=${VF_BIREFNET_DIR:-}" \
     -v "${APP_DIR}:/bmcp/app" \
     -v "${WORKSPACE_DIR}:/bmcp/workspace" \
     -v "${MODELS_DIR}:/bmcp/models:ro" \
