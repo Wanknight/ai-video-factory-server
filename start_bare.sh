@@ -49,8 +49,17 @@ in_container() {
 if ! in_container; then
   mkdir -p "${WORKSPACE_DIR}/"{assets,cache_index,projects,audit,run,logs,redis}
 
-  echo "[host 1/3] Ensuring Redis (vf-redis) is running..."
-  if ! ${CONTAINER_CLI} ps --format '{{.Names}}' | grep -qx 'vf-redis'; then
+  echo "[host 1/3] Ensuring Redis is reachable on port 6379..."
+  redis_port_open() {
+    python3 -c "import socket; s=socket.socket(); s.settimeout(0.5); r=s.connect_ex(('127.0.0.1', 6379)); s.close(); raise SystemExit(0 if r == 0 else 1)" 2>/dev/null
+  }
+  if redis_port_open; then
+    echo "  -> Redis already listening on 127.0.0.1:6379 (reusing existing instance)."
+    # Remove crash-looping vf-redis if someone started it earlier against an occupied port.
+    if ${CONTAINER_CLI} ps -a --format '{{.Names}} {{.Status}}' | grep -E '^vf-redis Restarting'; then
+      ${CONTAINER_CLI} rm -f vf-redis >/dev/null 2>&1 || true
+    fi
+  elif ! ${CONTAINER_CLI} ps --format '{{.Names}}' | grep -qx 'vf-redis'; then
     ${CONTAINER_CLI} rm -f vf-redis >/dev/null 2>&1 || true
     ${CONTAINER_CLI} run -d --name vf-redis --net=host --restart=always \
       -v "${WORKSPACE_DIR}/redis:/data" \
