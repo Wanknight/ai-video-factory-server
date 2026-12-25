@@ -52,7 +52,7 @@ if ! in_container; then
   echo "[host 1/3] Ensuring Redis (vf-redis) is running..."
   if ! ${CONTAINER_CLI} ps --format '{{.Names}}' | grep -qx 'vf-redis'; then
     ${CONTAINER_CLI} rm -f vf-redis >/dev/null 2>&1 || true
-    ${CONTAINER_CLI} run -d --name vf-redis --net=host --restart=unless-stopped \
+    ${CONTAINER_CLI} run -d --name vf-redis --net=host --restart=always \
       -v "${WORKSPACE_DIR}/redis:/data" \
       redis:7-alpine --appendonly yes --dir /data >/dev/null
     sleep 1
@@ -64,7 +64,7 @@ if ! in_container; then
   if ! ${CONTAINER_CLI} ps --format '{{.Names}}' | grep -qx "${RUNTIME_NAME}"; then
     ${CONTAINER_CLI} rm -f "${RUNTIME_NAME}" >/dev/null 2>&1 || true
     # shellcheck disable=SC2086
-    ${CONTAINER_CLI} run -d --name "${RUNTIME_NAME}" --net=host --ipc=host --restart=unless-stopped \
+    ${CONTAINER_CLI} run -d --name "${RUNTIME_NAME}" --net=host --ipc=host --restart=always \
       ${GPU_FLAG} \
       -v /bmcp:/bmcp \
       -w "${APP_DIR}" \

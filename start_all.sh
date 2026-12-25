@@ -17,7 +17,7 @@ mkdir -p "${WORKSPACE_DIR}/"{assets,cache_index,projects,audit}
 echo "[1/3] Starting Redis container (vf-redis)..."
 if ! ${CONTAINER_CLI} ps --format '{{.Names}}' | grep -qx 'vf-redis'; then
   ${CONTAINER_CLI} rm -f vf-redis >/dev/null 2>&1 || true
-  ${CONTAINER_CLI} run -d --name vf-redis --net=host --restart=unless-stopped \
+  ${CONTAINER_CLI} run -d --name vf-redis --net=host --restart=always \
     -v "${WORKSPACE_DIR}/redis:/data" \
     redis:7-alpine --appendonly yes --dir /data >/dev/null
   sleep 1
@@ -40,7 +40,7 @@ if [[ -n "${PROFILE}" ]]; then
   GATEWAY_ENV+=(-e "VF_POOL_PROFILE=${PROFILE}")
 fi
 
-${CONTAINER_CLI} run -d --name vf-gateway --net=host --restart=unless-stopped \
+${CONTAINER_CLI} run -d --name vf-gateway --net=host --restart=always \
   -v "${APP_DIR}:/bmcp/app" \
   -v "${WORKSPACE_DIR}:/bmcp/workspace" \
   -v "${MODELS_DIR}:/bmcp/models:ro" \
@@ -71,7 +71,7 @@ PY
   fi
   ${CONTAINER_CLI} rm -f "${NAME}" >/dev/null 2>&1 || true
   echo "  -> ${NAME} (pool=${POOL}, script=${WORKER_SCRIPT})"
-  ${CONTAINER_CLI} run -d --name "${NAME}" --net=host --restart=unless-stopped \
+  ${CONTAINER_CLI} run -d --name "${NAME}" --net=host --restart=always \
     --gpus "device=${GPU_ID}" \
     -e "CUDA_VISIBLE_DEVICES=0" \
     -e "VF_GPU_ID=${GPU_ID}" \
