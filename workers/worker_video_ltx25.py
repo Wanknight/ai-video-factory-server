@@ -29,11 +29,22 @@ class LTX25Worker(BaseWorker):
         torch = _try_import_torch()
         if torch is None:
             raise RuntimeError("PyTorch is required in real GPU mode (use --dry-run on non-GPU hosts).")
-        from diffusers import DiffusionPipeline  # type: ignore
+        from diffusers import LTX2ImageToVideoPipeline  # type: ignore
 
-        self.pipe = DiffusionPipeline.from_pretrained(
+        if not (self.model_dir / "model_index.json").exists():
+            # Single-file ComfyUI layout detected (diffusion_models/, text_encoders/, vae/).
+            dm_files = sorted((self.model_dir / "diffusion_models").glob("*.safetensors"))
+            if not dm_files:
+                raise RuntimeError(f"No model_index.json or diffusion_models/*.safetensors found in {self.model_dir}")
+            self.pipe = LTX2ImageToVideoPipeline.from_single_file(
+                str(dm_files[0]),
+                dtype=torch.bfloat16,
+            ).to("cuda")
+            return
+
+        self.pipe = LTX2ImageToVideoPipeline.from_pretrained(
             str(self.model_dir),
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
         ).to("cuda")
 
     def validate_params(
@@ -111,6 +122,7 @@ class LTX25Worker(BaseWorker):
             "width": params["width"],
             "height": params["height"],
             "num_frames": params["num_frames"],
+            "frame_rate": float(params["fps"]),
             "num_inference_steps": params["steps"],
             "guidance_scale": params["cfg"],
             "generator": generator,

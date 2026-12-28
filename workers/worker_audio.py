@@ -67,20 +67,57 @@ class AudioWorker(BaseWorker):
         torch = _try_import_torch()
         if torch is None:
             raise RuntimeError("PyTorch is required in real GPU mode (use --dry-run on non-GPU hosts).")
-        from transformers import AutoModel, pipeline  # type: ignore
 
-        self.tts_model = AutoModel.from_pretrained(
+        # Stage 1: Qwen3-TTS-12Hz-1.7B-CustomVoice (uses official `qwen_tts` package per model README).
+        try:
+            from qwen_tts import Qwen3TTSModel  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                "Missing 'qwen-tts' package required for Qwen3-TTS-12Hz-1.7B-CustomVoice. "
+                "Install pure-Python deps into /bmcp/pydeps with --no-deps (do NOT overwrite torch)."
+            ) from exc
+
+        attn_impl = os.getenv("VF_TTS_ATTN_IMPL", "sdpa").strip() or "sdpa"
+        self.tts_model = Qwen3TTSModel.from_pretrained(
             str(self.model_dir),
-            trust_remote_code=True,
-            torch_dtype=torch.bfloat16,
-        ).to("cuda")
+            device_map="cuda:0",
+            dtype=torch.bfloat16,
+            attn_implementation=attn_impl,
+        )
+
+        # Stage 2: Qwen3-ASR-1.7B (native in transformers 5.16.1).
+        from transformers import pipeline  # type: ignore
+
         self.asr_model = pipeline(
             "automatic-speech-recognition",
             model=str(self.asr_dir),
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
             device=0,
             return_timestamps="word",
         )
+
+    def _resolve_tts_speaker(self, requested: str) -> str:
+        """Map friendly voice_style aliases to valid Qwen3-TTS CustomVoice speaker names."""
+        alias_map = {
+            "professional_male_zh": "Ryan",
+            "male_zh": "Uncle_Fu",
+            "female_zh": "Vivian",
+            "warm_female_zh": "Serena",
+        }
+        candidate = alias_map.get(requested, requested)
+        if hasattr(self.tts_model, "get_supported_speakers"):
+            try:
+                supported = list(self.tts_model.get_supported_speakers() or [])
+                if supported:
+                    if candidate in supported:
+                        return candidate
+                    for fallback in ("Vivian", "Ryan", "Serena"):
+                        if fallback in supported:
+                            return fallback
+                    return str(supported[0])
+            except Exception:
+                pass
+        return candidate or "Vivian"
 
     def validate_params(
         self,
@@ -91,16 +128,22 @@ class AudioWorker(BaseWorker):
     ) -> Dict[str, Any]:
         if not prompt.strip():
             raise ValueError("audio worker requires non-empty narration text in `prompt`.")
-        voice = str(params.get("voice") or params.get("voice_style") or "professional_male_zh")
+        voice = str(params.get("voice") or params.get("voice_style") or "Vivian")
+        instruct = str(params.get("instruct") or "")
         sample_rate = int(params.get("sample_rate", 24000))
         speed = float(params.get("speed", 1.0))
         if not (0.5 <= speed <= 2.0):
             raise ValueError(f"speed must be in [0.5, 2.0], got {speed}")
+        lang_raw = str(params.get("language", "Chinese"))
+        language = "Chinese" if lang_raw.lower() in {"zh", "zh-cn", "chinese"} else (
+            "English" if lang_raw.lower() in {"en", "en-us", "english"} else lang_raw
+        )
         return {
             "voice": voice,
+            "instruct": instruct,
             "sample_rate": sample_rate,
             "speed": speed,
-            "language": str(params.get("language", "zh")),
+            "language": language,
         }
 
     def run_inference(
@@ -129,13 +172,15 @@ class AudioWorker(BaseWorker):
 
         import soundfile as sf  # type: ignore
 
-        # Stage 1: Qwen3-TTS narration synthesis
-        wav_data, sr = self.tts_model.generate(
+        # Stage 1: Qwen3-TTS narration synthesis via generate_custom_voice()
+        speaker = self._resolve_tts_speaker(params["voice"])
+        wavs, sr = self.tts_model.generate_custom_voice(
             text=prompt,
-            voice=params["voice"],
-            speed=params["speed"],
             language=params["language"],
+            speaker=speaker,
+            instruct=params["instruct"] or "",
         )
+        wav_data = wavs[0] if isinstance(wavs, (list, tuple)) else wavs
         sf.write(str(wav_path), wav_data, int(sr))
         duration_sec = len(wav_data) / float(sr)
 
@@ -152,6 +197,7 @@ class AudioWorker(BaseWorker):
         ts_payload = {
             "text": prompt.strip(),
             "duration_ms": int(round(duration_sec * 1000)),
+            "speaker": speaker,
             "words": words,
         }
         ts_path.write_text(json.dumps(ts_payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -160,7 +206,7 @@ class AudioWorker(BaseWorker):
             output_path=wav_path,
             output_ext="wav",
             extra_files={"timestamps": (ts_path, "json")},
-            extra_metadata={"duration_ms": ts_payload["duration_ms"], "voice": params["voice"]},
+            extra_metadata={"duration_ms": ts_payload["duration_ms"], "voice": speaker},
         )
 
 
