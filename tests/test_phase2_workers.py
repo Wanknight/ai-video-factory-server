@@ -225,3 +225,21 @@ def test_base_worker_cluster_integration(tmp_path, monkeypatch):
     hb = fake_r.hgetall("worker:gpu:0")
     assert hb["pool"] == "video_wan22"
     assert hb["status"] == "online"
+
+
+def test_video_utils_handles_float32_frames(tmp_path):
+    numpy = pytest.importorskip("numpy")
+    from workers._video_utils import export_frames_to_mp4, save_last_frame
+
+    frames = [numpy.full((64, 64, 3), 0.5, dtype=numpy.float32) for _ in range(4)]
+    mp4_path = tmp_path / "f32.mp4"
+    last_png = tmp_path / "f32_last.png"
+
+    export_frames_to_mp4(frames, mp4_path, fps=8)
+    save_last_frame(frames, last_png)
+
+    assert mp4_path.exists() and mp4_path.stat().st_size > 0
+    assert last_png.exists()
+    with Image.open(last_png) as im:
+        assert im.mode == "RGB"
+        assert im.size == (64, 64)

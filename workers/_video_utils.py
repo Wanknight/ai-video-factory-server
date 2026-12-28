@@ -46,12 +46,26 @@ def write_dry_run_mp4(
     return output_path
 
 
-def export_frames_to_mp4(frames: List[Any], output_path: Path, fps: int) -> Path:
-    """Export list of PIL Images or numpy RGB frames to H.264 MP4 via diffusers/imageio."""
-    import imageio.v2 as imageio  # type: ignore
+def _to_uint8_rgb(frame: Any) -> Any:
     import numpy as np  # type: ignore
 
-    arrays = [np.asarray(f.convert("RGB")) if isinstance(f, Image.Image) else np.asarray(f) for f in frames]
+    if isinstance(frame, Image.Image):
+        return np.asarray(frame.convert("RGB"), dtype=np.uint8)
+    arr = np.asarray(frame)
+    if np.issubdtype(arr.dtype, np.floating):
+        arr = np.clip(arr, 0.0, 1.0) * 255.0
+        arr = np.rint(arr).astype(np.uint8)
+    elif arr.dtype != np.uint8:
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
+    if arr.ndim == 3 and arr.shape[-1] == 4:
+        arr = arr[..., :3]
+    return arr
+
+
+def export_frames_to_mp4(frames: List[Any], output_path: Path, fps: int) -> Path:
+    """Export list of PIL Images or numpy RGB frames (uint8 or float [0,1]) to H.264 MP4."""
+    import imageio.v2 as imageio  # type: ignore
+
     with imageio.get_writer(
         str(output_path),
         fps=fps,
@@ -59,8 +73,8 @@ def export_frames_to_mp4(frames: List[Any], output_path: Path, fps: int) -> Path
         pixelformat="yuv420p",
         macro_block_size=1,
     ) as writer:
-        for arr in arrays:
-            writer.append_data(arr)
+        for frame in frames:
+            writer.append_data(_to_uint8_rgb(frame))
     return output_path
 
 
@@ -69,5 +83,5 @@ def save_last_frame(frames: List[Any], last_frame_path: Path) -> Path:
     if isinstance(last, Image.Image):
         last.convert("RGB").save(last_frame_path, format="PNG")
     else:
-        Image.fromarray(last).convert("RGB").save(last_frame_path, format="PNG")
+        Image.fromarray(_to_uint8_rgb(last)).convert("RGB").save(last_frame_path, format="PNG")
     return last_frame_path
