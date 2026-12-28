@@ -40,6 +40,29 @@ def _build_mock_timestamps(text: str, duration_sec: float) -> Dict[str, Any]:
     return {"text": text.strip(), "duration_ms": int(round(duration_sec * 1000)), "words": words}
 
 
+def _patch_transformers_check_model_inputs() -> None:
+    """Bridge transformers 4.x `@check_model_inputs()` calls used by qwen_tts 0.1.1 on transformers 5.x."""
+    try:
+        import transformers.utils as _tu  # type: ignore
+        import transformers.utils.generic as _tg  # type: ignore
+    except Exception:
+        return
+
+    orig = getattr(_tg, "check_model_inputs", None)
+    if orig is None or getattr(orig, "_vf_compat_patched", False):
+        return
+
+    def _compat_cmi(func=None, *args: Any, **kwargs: Any):
+        if func is None:
+            return lambda f: orig(f, *args, **kwargs)
+        return orig(func, *args, **kwargs)
+
+    _compat_cmi._vf_compat_patched = True  # type: ignore[attr-defined]
+    _tg.check_model_inputs = _compat_cmi
+    if hasattr(_tu, "check_model_inputs"):
+        _tu.check_model_inputs = _compat_cmi
+
+
 def _unwrap_nested_model_dir(path: Path) -> Path:
     """Handle downloaded archives with an extra identical subdir (e.g. X/X/config.json)."""
     if (path / "config.json").exists():
@@ -69,11 +92,12 @@ class AudioWorker(BaseWorker):
             raise RuntimeError("PyTorch is required in real GPU mode (use --dry-run on non-GPU hosts).")
 
         # Stage 1: Qwen3-TTS-12Hz-1.7B-CustomVoice (uses official `qwen_tts` package per model README).
+        _patch_transformers_check_model_inputs()
         try:
             from qwen_tts import Qwen3TTSModel  # type: ignore
         except ImportError as exc:
             raise RuntimeError(
-                "Missing 'qwen-tts' package required for Qwen3-TTS-12Hz-1.7B-CustomVoice. "
+                f"Failed to import 'qwen_tts' ({exc}). "
                 "Install pure-Python deps into /bmcp/pydeps with --no-deps (do NOT overwrite torch)."
             ) from exc
 

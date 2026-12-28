@@ -38,27 +38,28 @@ class MiniMaxH3Worker(BaseWorker):
         if self.exec_mode not in VALID_EXEC_MODES:
             raise ValueError(f"VF_H3_EXEC_MODE must be one of {sorted(VALID_EXEC_MODES)}, got '{self.exec_mode}'")
 
-        from diffusers import DiffusionPipeline  # type: ignore
+        workflow = os.getenv("VF_H3_WORKFLOW", "fl2va").strip().lower() or "fl2va"
+        if workflow not in {"t2va", "fl2va", "ref2va"}:
+            raise ValueError(f"VF_H3_WORKFLOW must be one of t2va/fl2va/ref2va, got '{workflow}'")
+
+        from diffusers import ModularPipeline  # type: ignore
+
+        # MiniMax-H3 is modular-only in diffusers 0.41.0 (guidance-distilled, no CFG/negative_prompt).
+        self.pipe = ModularPipeline.from_pretrained(str(self.model_dir), workflow=workflow)
+        self.pipe.load_components(dtype=torch.bfloat16)
+        self.workflow = workflow
 
         if self.exec_mode == "cpu_offload_encoder":
-            # Load pipeline components with text encoder on CPU RAM so 66GB BF16 backbone fits in 96GB HBM.
-            self.pipe = DiffusionPipeline.from_pretrained(
-                str(self.model_dir),
-                torch_dtype=torch.bfloat16,
-            )
-            if hasattr(self.pipe, "text_encoder") and self.pipe.text_encoder is not None:
+            # text_encoder (~63GB) + transformer (~62GB) > 96GB HBM -> keep offload enabled.
+            if hasattr(self.pipe, "enable_model_cpu_offload"):
+                self.pipe.enable_model_cpu_offload()
+            elif hasattr(self.pipe, "text_encoder") and self.pipe.text_encoder is not None:
                 self.text_encoder = self.pipe.text_encoder.to("cpu")
-                self.pipe.text_encoder = None
-            if hasattr(self.pipe, "transformer") and self.pipe.transformer is not None:
-                self.pipe.transformer.to("cuda")
-            if hasattr(self.pipe, "vae") and self.pipe.vae is not None:
-                self.pipe.vae.to("cuda")
+                if hasattr(self.pipe, "to"):
+                    self.pipe.to("cuda")
         else:
-            # INT8_convrot full-resident mode.
-            self.pipe = DiffusionPipeline.from_pretrained(
-                str(self.model_dir),
-                torch_dtype=torch.bfloat16,
-            ).to("cuda")
+            if hasattr(self.pipe, "to"):
+                self.pipe.to("cuda")
 
     def validate_params(
         self,
@@ -122,56 +123,39 @@ class MiniMaxH3Worker(BaseWorker):
             )
 
         torch = _try_import_torch()
-        ref_images = [Image.open(p).convert("RGB") for p in input_paths]
+        ref_images = [Image.open(p).convert("RGB").resize((params["width"], params["height"])) for p in input_paths]
         generator = torch.Generator(device="cuda").manual_seed(seed)
 
-        if params["exec_mode"] == "cpu_offload_encoder" and self.text_encoder is not None:
-            # Stage 1: temporarily move Qwen3-VL-32B encoder to GPU -> encode -> offload back to CPU RAM.
+        # MiniMax-H3 is guidance-distilled: no negative_prompt and no guidance_scale.
+        call_kwargs: Dict[str, Any] = {
+            "prompt": prompt,
+            "num_frames": params["num_frames"],
+            "width": params["width"],
+            "height": params["height"],
+            "num_inference_steps": params["steps"],
+            "generator": generator,
+        }
+        if ref_images:
+            call_kwargs["image"] = ref_images if len(ref_images) > 1 else ref_images[0]
+
+        if self.text_encoder is not None:
+            # Fallback manual offload when pipeline does not implement enable_model_cpu_offload().
             self.text_encoder.to("cuda")
             try:
-                self.pipe.text_encoder = self.text_encoder
-                with torch.inference_mode():
-                    if hasattr(self.pipe, "encode_prompt"):
-                        prompt_embeds = self.pipe.encode_prompt(prompt=prompt, negative_prompt=negative_prompt or None)
-                    else:
-                        prompt_embeds = None
+                if hasattr(self.pipe, "encode_prompt"):
+                    prompt_embeds = self.pipe.encode_prompt(prompt=prompt)
+                else:
+                    prompt_embeds = None
             finally:
-                self.pipe.text_encoder = None
                 self.text_encoder.to("cpu")
                 gc.collect()
                 torch.cuda.empty_cache()
-
-            call_kwargs: Dict[str, Any] = {
-                "num_frames": params["num_frames"],
-                "width": params["width"],
-                "height": params["height"],
-                "num_inference_steps": params["steps"],
-                "guidance_scale": params["cfg"],
-                "generator": generator,
-            }
-            if ref_images:
-                call_kwargs["image"] = ref_images if len(ref_images) > 1 else ref_images[0]
             if isinstance(prompt_embeds, dict):
                 call_kwargs.update(prompt_embeds)
-            else:
-                call_kwargs["prompt"] = prompt
-            output = self.pipe(**call_kwargs)
-        else:
-            call_kwargs = {
-                "prompt": prompt,
-                "negative_prompt": negative_prompt or None,
-                "num_frames": params["num_frames"],
-                "width": params["width"],
-                "height": params["height"],
-                "num_inference_steps": params["steps"],
-                "guidance_scale": params["cfg"],
-                "generator": generator,
-            }
-            if ref_images:
-                call_kwargs["image"] = ref_images if len(ref_images) > 1 else ref_images[0]
-            output = self.pipe(**call_kwargs)
 
-        frames = output.frames[0]
+        output = self.pipe(**call_kwargs)
+        raw_frames = getattr(output, "frames", None) or getattr(output, "videos", None) or output[0]
+        frames = raw_frames[0] if isinstance(raw_frames, (list, tuple)) and raw_frames and isinstance(raw_frames[0], (list, tuple)) else raw_frames
         export_frames_to_mp4(frames, out_mp4, fps=params["fps"])
         save_last_frame(frames, last_png)
 
