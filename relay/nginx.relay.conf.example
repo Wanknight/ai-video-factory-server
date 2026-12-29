@@ -27,7 +27,9 @@ server {
     proxy_send_timeout    300s;
     proxy_read_timeout    300s;
 
-    proxy_set_header Host              $host;
+    # Preserve client-facing host AND port (:8443) so signed asset URLs work across both 10.x and 192.x LANs.
+    proxy_set_header Host              $http_host;
+    proxy_set_header X-Forwarded-Host  $http_host;
     proxy_set_header X-Real-IP         $remote_addr;
     proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
@@ -37,12 +39,42 @@ server {
         proxy_pass http://vf_gateway_upstream/healthz;
     }
 
-    # Standard API endpoints (require per-user Bearer token via VF_API_TOKENS on gateway)
+    # Filtered OpenAPI contract (OpenAI-compatible client routes only, no ops/admin routes)
+    location = /openapi-external.json {
+        proxy_pass http://vf_gateway_upstream/openapi-external.json;
+    }
+
+    # Restrict admin key management API to internal 10.x ops subnet (defense-in-depth)
+    location /v1/admin/ {
+        allow 10.0.0.0/8;
+        allow 127.0.0.1;
+        deny all;
+        proxy_pass http://vf_gateway_upstream/v1/admin/;
+    }
+
+    # Restrict Prometheus scrape endpoint to internal 10.x ops subnet
+    location = /v1/metrics/prometheus {
+        # allow 10.0.0.0/8;
+        # deny all;
+        proxy_pass http://vf_gateway_upstream/v1/metrics/prometheus;
+    }
+
+    # Streamable HTTP MCP endpoint for agents on BOTH 10.x and 192.x subnets
+    location = /mcp {
+        proxy_pass http://vf_gateway_upstream/mcp;
+        proxy_buffering off;
+        proxy_cache off;
+        chunked_transfer_encoding on;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # Standard API endpoints (require Bearer token / dynamic API key or valid signed asset URL)
     location /v1/ {
         proxy_pass http://vf_gateway_upstream/v1/;
     }
 
-    # Built-in monitoring dashboard (optionally restrict to admin subnet)
+    # Built-in monitoring dashboard (recommend restricting to 10.x admin subnet)
     location = /dashboard {
         # allow 10.0.0.0/8;
         # deny all;

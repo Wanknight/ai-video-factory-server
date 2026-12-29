@@ -683,6 +683,52 @@ class FairScheduler:
             self._audit_task(updated)
         return updated
 
+    def cancel_task(self, task_id: str) -> Optional[bool]:
+        """Cancel a single queued task.
+
+        Returns ``None`` if the task does not exist, ``True`` if transitioned to canceled,
+        or ``False`` if the task is already running or in a terminal state.
+        """
+        if not self.redis.exists(f"task:{task_id}"):
+            return None
+        status = self.redis.hget(f"task:{task_id}", "status")
+        if status != TaskStatus.QUEUED.value:
+            return False
+        now_ts = time.time()
+        self.redis.hset(
+            f"task:{task_id}",
+            mapping={"status": TaskStatus.CANCELED.value, "finished_at": str(now_ts)},
+        )
+        task = self.get_task(task_id)
+        if task is not None:
+            self._audit_task(task)
+        return True
+
+    def list_tasks(
+        self,
+        *,
+        project_ids: Optional[List[str]] = None,
+        task_types: Optional[set] = None,
+        limit: int = 50,
+        order: str = "desc",
+    ) -> List[Dict[str, Any]]:
+        """List tasks across specified projects (or all active projects when ``None``)."""
+        if project_ids is None:
+            target_projects = sorted(self.redis.smembers("projects:active"))
+        else:
+            target_projects = list(project_ids)
+        items: List[Dict[str, Any]] = []
+        for pid in target_projects:
+            for tid in self.redis.lrange(f"project:{pid}:tasks", 0, -1):
+                task = self.get_task(tid)
+                if task is None:
+                    continue
+                if task_types and task.get("task_type") not in task_types:
+                    continue
+                items.append(task)
+        items.sort(key=lambda t: float(t.get("created_at") or 0.0), reverse=(order != "asc"))
+        return items[: max(1, min(limit, 200))]
+
     def cancel_batch(self, batch_id: str) -> Optional[int]:
         if not self.redis.exists(f"batch:{batch_id}"):
             return None

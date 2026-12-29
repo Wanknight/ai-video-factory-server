@@ -13,16 +13,24 @@ from typing import Any, Dict, List, Optional
 
 import redis
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
-from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
 from postproc.contact_sheet import IMAGE_EXTS, VIDEO_EXTS, build_experiment_visuals
 
-from .auth import AuthPrincipal, authenticate_request, ensure_project_permission, extract_client_ip
-from .compat_openai import create_openai_compat_router
+from .api_keys import ApiKeyStore
+from .auth import AuthPrincipal, authenticate_request, ensure_project_permission, ensure_scope, extract_client_ip
+from .compat_openai import (
+    OpenAIAPIError,
+    build_external_openapi_schema,
+    create_openai_compat_router,
+)
 from .config import Settings, check_insecure_startup, load_settings
 from .dashboard import DASHBOARD_HTML
+from .mcp_endpoint import create_mcp_router
 from .metrics import compute_model_metrics, render_prometheus_metrics
 from .scheduler import FairScheduler
+from pydantic import BaseModel, Field
 from .schemas import (
     AssetUploadResponse,
     BatchCancelResponse,
@@ -41,6 +49,17 @@ from .schemas import (
     SystemStatusResponse,
 )
 from .storage import AssetStorage, parse_range_header
+
+
+class _CreateApiKeyRequest(BaseModel):
+    user: str = Field(..., min_length=1, max_length=64)
+    name: str = ""
+    role: str = "user"  # "user" | "admin"
+    scopes: Optional[List[str]] = None
+    allowed_projects: Optional[List[str]] = None
+    allowed_models: Optional[List[str]] = None
+    rpm_limit: int = Field(default=60, ge=0, le=10000)
+    ttl_sec: Optional[int] = Field(default=None, ge=60)
 
 
 def _get_disk_stats(path: Path) -> Dict[str, float]:
@@ -63,6 +82,7 @@ def create_app(
     r_client = redis_client or redis.Redis.from_url(cfg.redis_url, decode_responses=True)
     storage = AssetStorage(cfg, r_client)
     scheduler = FairScheduler(cfg, r_client, storage)
+    api_keys = ApiKeyStore(r_client)
 
     async def _reaper_loop() -> None:
         while True:
@@ -102,6 +122,39 @@ def create_app(
     app.state.redis = r_client
     app.state.storage = storage
     app.state.scheduler = scheduler
+    app.state.api_keys = api_keys
+
+    if cfg.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cfg.cors_origins,
+            allow_credentials="*" not in cfg.cors_origins,
+            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_headers=[
+                "Authorization",
+                "Content-Type",
+                "X-API-Key",
+                "X-VF-Owner",
+                "X-VF-Project-Id",
+                "X-VF-Tenant",
+                "Mcp-Session-Id",
+                "Range",
+            ],
+            expose_headers=[
+                "X-VF-Batch-Id",
+                "X-VF-Task-Id",
+                "X-VF-Cache-Hit",
+                "X-VF-ASR-Timestamps",
+                "Mcp-Session-Id",
+                "Content-Range",
+                "Accept-Ranges",
+                "Content-Disposition",
+            ],
+        )
+
+    @app.exception_handler(OpenAIAPIError)
+    async def _openai_error_handler(_request: Request, exc: OpenAIAPIError) -> JSONResponse:
+        return exc.to_response()
 
     def require_auth(request: Request) -> AuthPrincipal:
         return authenticate_request(request, cfg)
@@ -113,6 +166,10 @@ def create_app(
     @app.get("/healthz")
     def healthz() -> Dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/openapi-external.json", include_in_schema=False)
+    def openapi_external() -> Dict[str, Any]:
+        return build_external_openapi_schema(app)
 
     @app.get("/dashboard", response_class=HTMLResponse)
     def dashboard() -> HTMLResponse:
@@ -145,8 +202,17 @@ def create_app(
     def download_asset(
         asset_id: str,
         request: Request,
-        _principal: AuthPrincipal = Depends(require_auth),
+        exp: Optional[int] = Query(default=None),
+        sig: Optional[str] = Query(default=None),
     ) -> StreamingResponse:
+        if exp is not None or sig is not None:
+            if exp is None or sig is None or not cfg.verify_asset_signature(asset_id, exp, sig):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid or expired asset signature",
+                )
+        else:
+            authenticate_request(request, cfg)
         resolved = storage.resolve_asset(asset_id)
         if resolved is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
@@ -461,8 +527,70 @@ def create_app(
         text = render_prometheus_metrics(cfg, scheduler, disk, window_hours=window_hours)
         return PlainTextResponse(content=text, media_type="text/plain; version=0.0.4; charset=utf-8")
 
-    # OpenAI-compatible adapter layer (for New API integration: A + B coexistence)
+    # ------------------------------------------------------------------
+    # Dynamic API key management (zero-restart create / list / revoke)
+    # ------------------------------------------------------------------
+
+    def _require_key_admin(principal: AuthPrincipal) -> None:
+        if principal.role != "admin" and not principal.has_scope("admin:keys"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Admin role or 'admin:keys' scope is required",
+            )
+
+    @app.post("/v1/admin/keys", status_code=status.HTTP_201_CREATED)
+    def create_api_key(
+        req: _CreateApiKeyRequest,
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        _require_key_admin(principal)
+        try:
+            return api_keys.create_key(
+                user=req.user,
+                name=req.name,
+                role=req.role,
+                scopes=req.scopes,
+                allowed_projects=req.allowed_projects,
+                allowed_models=req.allowed_models,
+                rpm_limit=req.rpm_limit,
+                ttl_sec=req.ttl_sec,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/v1/admin/keys")
+    def list_api_keys(principal: AuthPrincipal = Depends(require_auth)) -> Dict[str, Any]:
+        _require_key_admin(principal)
+        return {"data": api_keys.list_keys()}
+
+    @app.get("/v1/admin/keys/{key_id}")
+    def get_api_key(key_id: str, principal: AuthPrincipal = Depends(require_auth)) -> Dict[str, Any]:
+        _require_key_admin(principal)
+        rec = api_keys.get_key(key_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="API key not found")
+        return rec
+
+    @app.post("/v1/admin/keys/{key_id}/revoke")
+    def revoke_api_key(key_id: str, principal: AuthPrincipal = Depends(require_auth)) -> Dict[str, Any]:
+        _require_key_admin(principal)
+        rec = api_keys.revoke_key(key_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="API key not found")
+        return rec
+
+    @app.delete("/v1/admin/keys/{key_id}")
+    def delete_api_key(key_id: str, principal: AuthPrincipal = Depends(require_auth)) -> Dict[str, Any]:
+        _require_key_admin(principal)
+        ok = api_keys.delete_key(key_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="API key not found")
+        return {"key_id": key_id, "deleted": True}
+
+    # OpenAI-compatible adapter layer (for New API & dual-LAN proxy integration)
     app.include_router(create_openai_compat_router(cfg, storage, scheduler))
+    # Remote Streamable HTTP MCP endpoint (/mcp, proxied through New API Nginx)
+    app.include_router(create_mcp_router(cfg, storage, scheduler))
 
     return app
 

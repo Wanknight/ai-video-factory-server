@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
+import secrets
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -65,6 +69,9 @@ class Settings:
     alert_disk_free_gb_min: float
     alert_queue_depth_max: int
     tokens: Dict[str, TokenEntry] = field(default_factory=dict)
+    asset_signing_secret: str = ""
+    asset_url_ttl_sec: int = 1800
+    cors_origins: List[str] = field(default_factory=list)
 
     @property
     def auth_enabled(self) -> bool:
@@ -101,11 +108,46 @@ class Settings:
         ):
             path.mkdir(parents=True, exist_ok=True)
 
-    def build_asset_url(self, asset_id: str) -> str:
+    def build_asset_url(self, asset_id: str, *, base_url: Optional[str] = None) -> str:
         rel = f"/v1/assets/{asset_id}"
-        if self.public_base_url:
-            return f"{self.public_base_url.rstrip('/')}{rel}"
+        origin = (base_url if base_url is not None else self.public_base_url).strip().rstrip("/")
+        if origin:
+            return f"{origin}{rel}"
         return rel
+
+    def sign_asset_params(self, asset_id: str, *, ttl_sec: Optional[int] = None) -> Tuple[int, str]:
+        """Return (exp_unix_ts, hmac_sha256_hex) for short-lived asset download URLs."""
+        clean_id = asset_id.split(".", 1)[0].lower()
+        ttl = max(60, int(ttl_sec if ttl_sec is not None else self.asset_url_ttl_sec))
+        exp = int(time.time()) + ttl
+        msg = f"{clean_id}:{exp}".encode("utf-8")
+        secret = self.asset_signing_secret.encode("utf-8")
+        sig = hmac.new(secret, msg, hashlib.sha256).hexdigest()
+        return exp, sig
+
+    def verify_asset_signature(self, asset_id: str, exp: int, sig: str) -> bool:
+        """Verify HMAC-SHA256 asset URL signature and expiration."""
+        if not self.asset_signing_secret or not sig:
+            return False
+        if exp < int(time.time()):
+            return False
+        clean_id = asset_id.split(".", 1)[0].lower()
+        msg = f"{clean_id}:{exp}".encode("utf-8")
+        expected = hmac.new(self.asset_signing_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, sig)
+
+    def build_signed_asset_url(
+        self,
+        asset_id: str,
+        *,
+        base_url: Optional[str] = None,
+        ttl_sec: Optional[int] = None,
+    ) -> str:
+        url = self.build_asset_url(asset_id, base_url=base_url)
+        if not self.auth_enabled:
+            return url
+        exp, sig = self.sign_asset_params(asset_id, ttl_sec=ttl_sec)
+        return f"{url}?exp={exp}&sig={sig}"
 
     def card_pool_map(self) -> Dict[int, str]:
         return {c.gpu_id: c.pool for c in self.cards}
@@ -280,6 +322,29 @@ def load_settings(config_path: Optional[str | Path] = None) -> Settings:
         trusted_raw = str(server_cfg.get("trusted_proxies", ""))
     trusted_proxies = [x.strip() for x in trusted_raw.split(",") if x.strip()]
 
+    cors_raw = os.getenv("VF_CORS_ORIGINS")
+    if cors_raw is None:
+        cfg_cors = server_cfg.get("cors_origins", "")
+        if isinstance(cfg_cors, list):
+            cors_origins = [str(x).strip() for x in cfg_cors if str(x).strip()]
+        else:
+            cors_origins = [x.strip() for x in str(cfg_cors).split(",") if x.strip()]
+    else:
+        cors_origins = [x.strip() for x in cors_raw.split(",") if x.strip()]
+
+    tokens = _parse_tokens_env()
+    explicit_secret = (os.getenv("VF_ASSET_SIGNING_SECRET") or str(server_cfg.get("asset_signing_secret", ""))).strip()
+    if explicit_secret:
+        asset_signing_secret = explicit_secret
+    elif tokens:
+        # Stable across single-gateway restarts with the same tokens so issued URLs remain valid.
+        material = "vf-asset-sig:" + "|".join(sorted(tokens.keys()))
+        asset_signing_secret = hashlib.sha256(material.encode("utf-8")).hexdigest()
+    else:
+        asset_signing_secret = secrets.token_hex(32)
+
+    asset_url_ttl_sec = int(os.getenv("VF_ASSET_URL_TTL_SEC") or server_cfg.get("asset_url_ttl_sec", 1800))
+
     settings = Settings(
         config_path=path,
         active_profile=active_profile,
@@ -302,7 +367,10 @@ def load_settings(config_path: Optional[str | Path] = None) -> Settings:
         default_window_hours=int(mon_cfg.get("default_window_hours", 24)),
         alert_disk_free_gb_min=float(mon_cfg.get("alert_disk_free_gb_min", 100.0)),
         alert_queue_depth_max=int(mon_cfg.get("alert_queue_depth_max", 200)),
-        tokens=_parse_tokens_env(),
+        tokens=tokens,
+        asset_signing_secret=asset_signing_secret,
+        asset_url_ttl_sec=asset_url_ttl_sec,
+        cors_origins=cors_origins,
     )
     settings.ensure_dirs()
     return settings

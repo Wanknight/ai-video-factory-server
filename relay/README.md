@@ -20,11 +20,73 @@
 | 模型列表 | `qwen-image,qwen-image-edit,qwen3-tts,tts-1,wan22` |
 
 ### 暴露的兼容端点
-- `GET /v1/models` — 自动返回当前 `active_profile` 有卡可用的模型（含 `qwen3-tts`、`tts-1` 别名）
-- `POST /v1/images/generations` — 标准 OpenAI 生图（`b64_json` / `url`，直连 Card 14 `Qwen-Image`）
-- `POST /v1/images/edits` — Multipart 抠图重绘（直连 Card 12–13 `BiRefNet + Qwen-Image-Edit`）
-- `POST /v1/audio/speech` — 标准 OpenAI TTS（直连 Card 15 `Qwen3-TTS`，返回 `audio/wav`）
-- `POST /v1/videos` / `GET /v1/videos/{id}` / `GET /v1/videos/{id}/content` — 异步视频生成、轮询与 MP4 流式下载（直连 Card 0–11 `Wan2.2`）
+- `GET /v1/models` / `GET /v1/models/{model_id}` — 自动返回当前 `active_profile` 有卡可用的模型（含 `qwen3-tts`、`tts-1`、`tts-1-hd` 别名）
+- `POST /v1/images/generations` — 标准 OpenAI 生图（`b64_json` / **免 Token 短时签名 `url`**，直连 Card 14 `Qwen-Image`）
+- `POST /v1/images/edits` — 同时支持 `multipart/form-data`（`image` / `image[]` / `mask`）与 `application/json`（`image_base64` / `image_asset_id`），直连 Card 12–13 `BiRefNet + Qwen-Image-Edit`
+- `POST /v1/audio/speech` — 标准 OpenAI TTS（`wav` 原生，`mp3` 在安装 ffmpeg 时自动转码；若 ASR 产出时间戳则在 `X-VF-ASR-Timestamps` 响应头返回 base64 JSON）
+- `POST /v1/videos`（支持 JSON 与 `multipart/form-data` 上传 `input_reference`）/ `GET /v1/videos`（列表）/ `GET /v1/videos/{id}` / `DELETE /v1/videos/{id}`（取消排队任务）/ `GET /v1/videos/{id}/content`（HTTP Range 流式播 MP4，支持 Bearer 或签名 URL）
+- `GET /openapi-external.json` — 精简版对外 OpenAPI 契约（仅含 `/healthz` 与 OpenAI 兼容路由，不暴露运维接口）
+
+### 新增环境变量（双网段反代与多租户）
+- `VF_TRUSTED_PROXIES="<NewAPI机器内网IP>"` — 仅对信任反代透传的 `X-Forwarded-Proto` / `X-Forwarded-Host` 生成带端口的绝对签名 URL，确保 `10.x` 与 `192.x` 网段都能直接下载
+- `VF_ASSET_SIGNING_SECRET="<随机长密钥>"` — 可选；HMAC-SHA256 签名密钥（不填时若启用 Token 会按 Token 确定性派生）
+- `VF_ASSET_URL_TTL_SEC=1800` — 签名链接有效期（秒，默认 30 分钟）
+- `VF_CORS_ORIGINS="http://localhost:3000,https://app.internal"` — 可选；为 Web / 桌面客户端开启 CORS
+- 多用户共用一把 New API Token 时，可传请求头 `X-VF-Tenant: <user_id>` 或请求体字段 `user`，网关自动拆分为独立公平调度桶（如 `proj_newapi__alice`）
+
+---
+
+## 三、动态 API Key 管理（免重启签发 / 限流 / 热吊销）
+
+除引导管理员 Token（`VF_API_TOKEN`）外，现支持在 Redis 中动态签发哈希存储的客户端 Key（格式 `vf_<prefix>_<secret>`）：
+
+```bash
+export VF_ADMIN_URL="http://127.0.0.1:8866"
+export VF_ADMIN_TOKEN="<你的 VF_API_TOKEN>"
+
+# 生成一把受限 Key（支持绑定项目、模型白名单、RPM 限流与过期天数）
+python3 scripts/manage_keys.py create \
+  --user alice \
+  --name "alice-192-agent" \
+  --projects proj_alice \
+  --models qwen-image,qwen-image-edit,qwen3-tts,wan22 \
+  --rpm 60 \
+  --ttl-days 30
+
+# 查看全部 Key（仅显示前缀，不显示明文与哈希）
+python3 scripts/manage_keys.py list
+
+# 立即吊销（无需重启 810E 网关）
+python3 scripts/manage_keys.py revoke key_xxxxxxxx
+```
+
+> Nginx 模板默认已限制 `/v1/admin/` 仅允许 `10.0.0.0/8` 与 `127.0.0.1` 访问，**`192.x` 客户端无法调用管理接口**。
+
+---
+
+## 四、MCP 接入（10 与 192 网段通用，均走 New API 反代）
+
+### 方式 1：远程 Streamable HTTP MCP（`/mcp`，零本地安装）
+- 地址：`https://<NewAPI机器域名或IP>:8443/mcp`
+- 鉴权请求头：`Authorization: Bearer vf_xxx_yyy`
+- 暴露工具：`list_models`、`generate_image`、`edit_image`、`generate_speech`、`create_video`、`get_video_status`、`list_videos`、`cancel_video`（按 Key 的 `scopes` 动态过滤）。
+
+### 方式 2：本地 `stdio` MCP（支持读写调用者本机图片/音频/视频文件）
+```json
+{
+  "mcpServers": {
+    "videoflow": {
+      "command": "python",
+      "args": ["-m", "vf_cli.mcp_server"],
+      "env": {
+        "VF_SERVER_URL": "https://<NewAPI机器域名或IP>:8443",
+        "VF_API_KEY": "vf_xxx_yyy",
+        "VF_TENANT": "alice"
+      }
+    }
+  }
+}
+```
 
 ---
 
