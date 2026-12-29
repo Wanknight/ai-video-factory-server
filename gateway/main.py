@@ -18,6 +18,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from postproc.contact_sheet import IMAGE_EXTS, VIDEO_EXTS, build_experiment_visuals
 
 from .auth import AuthPrincipal, authenticate_request, ensure_project_permission, extract_client_ip
+from .compat_openai import create_openai_compat_router
 from .config import Settings, check_insecure_startup, load_settings
 from .dashboard import DASHBOARD_HTML
 from .metrics import compute_model_metrics, render_prometheus_metrics
@@ -459,6 +460,9 @@ def create_app(
         disk = _get_disk_stats(cfg.workspace_dir)
         text = render_prometheus_metrics(cfg, scheduler, disk, window_hours=window_hours)
         return PlainTextResponse(content=text, media_type="text/plain; version=0.0.4; charset=utf-8")
+
+    # OpenAI-compatible adapter layer (for New API integration: A + B coexistence)
+    app.include_router(create_openai_compat_router(cfg, storage, scheduler))
 
     return app
 

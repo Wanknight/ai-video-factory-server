@@ -3,7 +3,7 @@
 # NEVER expose Redis port 6379 through this proxy.
 
 upstream vf_gateway_upstream {
-    server <ZHENWU_810E_SERVER_IP>:8000 max_fails=3 fail_timeout=10s;
+    server <ZHENWU_810E_SERVER_IP>:8866 max_fails=3 fail_timeout=10s;
     keepalive 16;
 }
 
