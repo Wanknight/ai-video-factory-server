@@ -243,3 +243,41 @@ def test_video_utils_handles_float32_frames(tmp_path):
     with Image.open(last_png) as im:
         assert im.mode == "RGB"
         assert im.size == (64, 64)
+
+
+def test_edit_worker_pixel_lock_and_canvas_placement():
+    numpy = pytest.importorskip("numpy")
+    from workers.worker_edit import (
+        _adaptive_feather_radius,
+        _composite_preserved_subject,
+        _place_subject_on_canvas,
+    )
+
+    assert _adaptive_feather_radius((150, 132), 4) == 1
+    assert _adaptive_feather_radius((1024, 1024), 4) == 3
+
+    # Build a synthetic RGBA product (solid blue square in center of transparent canvas)
+    rgba = Image.new("RGBA", (400, 400), (0, 0, 0, 0))
+    prod = Image.new("RGBA", (200, 200), (12, 34, 56, 255))
+    rgba.paste(prod, (100, 100))
+
+    placed_rgba, working_rgb = _place_subject_on_canvas(rgba, canvas_w=720, canvas_h=1280)
+    assert placed_rgba.size == (720, 1280)
+    assert working_rgb.size == (720, 1280)
+
+    # Simulate an edit model that completely ruined/changed the whole frame to solid red
+    ruined_bg = Image.new("RGB", (720, 1280), (255, 0, 0))
+    locked = _composite_preserved_subject(ruined_bg, placed_rgba, edge_feather_px=1, ambient_tint_strength=0.08)
+    locked_arr = numpy.asarray(locked)
+    placed_arr = numpy.asarray(placed_rgba)
+
+    # Center pixel of product MUST be 100% pixel-identical to original product color
+    cy = int(round(1280 * 0.58))
+    cx = 720 // 2
+    assert tuple(locked_arr[cy, cx]) == (12, 34, 56)
+    # Corner pixel outside product MUST remain the generated studio background color
+    assert tuple(locked_arr[10, 10]) == (255, 0, 0)
+    # Subject occupies vertical safe zone (not squeezed tiny or clipped off edge)
+    alpha = placed_arr[..., 3]
+    assert alpha.max() == 255
+    assert int((alpha > 0).sum()) > 100_000
