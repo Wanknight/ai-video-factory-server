@@ -30,6 +30,7 @@ class MiniMaxH3Worker(BaseWorker):
         self.exec_mode = os.getenv("VF_H3_EXEC_MODE", "cpu_offload_encoder").strip().lower()
         self.pipe: Any = None
         self.text_encoder: Any = None
+        self._manual_swap = False
 
     def load_model(self) -> None:
         torch = _try_import_torch()
@@ -50,13 +51,27 @@ class MiniMaxH3Worker(BaseWorker):
         self.workflow = workflow
 
         if self.exec_mode == "cpu_offload_encoder":
-            # text_encoder (~63GB) + transformer (~62GB) > 96GB HBM -> keep offload enabled.
+            # text_encoder (~63GB) + transformer (~62GB) > 96GB HBM!
+            # Place ONLY lightweight/video components on CUDA; keep text_encoder on CPU RAM
+            # so we NEVER call pipe.to("cuda") across both 60GB+ giants simultaneously.
+            self.text_encoder = getattr(self.pipe, "text_encoder", None)
             if hasattr(self.pipe, "enable_model_cpu_offload"):
                 self.pipe.enable_model_cpu_offload()
-            elif hasattr(self.pipe, "text_encoder") and self.pipe.text_encoder is not None:
-                self.text_encoder = self.pipe.text_encoder.to("cpu")
-                if hasattr(self.pipe, "to"):
-                    self.pipe.to("cuda")
+                self.text_encoder = None
+            elif hasattr(self.pipe, "enable_sequential_cpu_offload"):
+                self.pipe.enable_sequential_cpu_offload()
+                self.text_encoder = None
+            else:
+                # Manual swap strategy (1.5TB host RAM makes keeping 63GB encoder on CPU trivial).
+                for comp_name in ("text_encoder", "transformer", "transformer_ref", "vae", "audio_vae"):
+                    comp = getattr(self.pipe, comp_name, None)
+                    if comp is not None and hasattr(comp, "to"):
+                        comp.to("cpu")
+                for comp_name in ("vae", "audio_vae"):
+                    comp = getattr(self.pipe, comp_name, None)
+                    if comp is not None and hasattr(comp, "to"):
+                        comp.to("cuda")
+                self._manual_swap = True
         else:
             if hasattr(self.pipe, "to"):
                 self.pipe.to("cuda")
@@ -138,22 +153,41 @@ class MiniMaxH3Worker(BaseWorker):
         if ref_images:
             call_kwargs["image"] = ref_images if len(ref_images) > 1 else ref_images[0]
 
-        if self.text_encoder is not None:
-            # Fallback manual offload when pipeline does not implement enable_model_cpu_offload().
+        if self._manual_swap and self.text_encoder is not None:
+            # Stage 1: move text_encoder (63G) to GPU -> encode -> offload back to CPU RAM
+            # Stage 2: move transformer (62G) to GPU -> denoise -> offload back to CPU RAM
+            # Never keeps both 60GB+ giants in 96GB HBM at the same time.
+            tr = getattr(self.pipe, "transformer", None) or getattr(self.pipe, "transformer_ref", None)
+            if tr is not None:
+                tr.to("cpu")
+            gc.collect()
+            torch.cuda.empty_cache()
+
             self.text_encoder.to("cuda")
             try:
                 if hasattr(self.pipe, "encode_prompt"):
                     prompt_embeds = self.pipe.encode_prompt(prompt=prompt)
                 else:
+                    # Run ModularPipeline blocks up to denoise if encode_prompt isn't exposed.
                     prompt_embeds = None
             finally:
                 self.text_encoder.to("cpu")
                 gc.collect()
                 torch.cuda.empty_cache()
+
             if isinstance(prompt_embeds, dict):
                 call_kwargs.update(prompt_embeds)
-
-        output = self.pipe(**call_kwargs)
+            if tr is not None:
+                tr.to("cuda")
+            try:
+                output = self.pipe(**call_kwargs)
+            finally:
+                if tr is not None:
+                    tr.to("cpu")
+                gc.collect()
+                torch.cuda.empty_cache()
+        else:
+            output = self.pipe(**call_kwargs)
         raw_frames = getattr(output, "frames", None) or getattr(output, "videos", None) or output[0]
         frames = raw_frames[0] if isinstance(raw_frames, (list, tuple)) and raw_frames and isinstance(raw_frames[0], (list, tuple)) else raw_frames
         export_frames_to_mp4(frames, out_mp4, fps=params["fps"])
