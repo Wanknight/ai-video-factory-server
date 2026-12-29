@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import wave
@@ -14,6 +15,8 @@ if __package__ in {None, ""}:
     __package__ = "workers"
 
 from .base_worker import BaseWorker, InferenceResult, _try_import_torch, run_worker_cli
+
+logger = logging.getLogger("vf.worker.audio")
 
 
 def _synthesize_silent_wav(path: Path, text: str, sample_rate: int = 24000) -> float:
@@ -41,11 +44,15 @@ def _build_mock_timestamps(text: str, duration_sec: float) -> Dict[str, Any]:
 
 
 def _patch_transformers_check_model_inputs() -> None:
-    """Bridge transformers 4.x `@check_model_inputs()` calls used by qwen_tts 0.1.1 on transformers 5.x."""
+    """Bridge transformers 4.x `@check_model_inputs()` calls ONLY if running on transformers 5.x."""
     try:
+        import transformers  # type: ignore
         import transformers.utils as _tu  # type: ignore
         import transformers.utils.generic as _tg  # type: ignore
     except Exception:
+        return
+
+    if not str(getattr(transformers, "__version__", "")).startswith("5."):
         return
 
     orig = getattr(_tg, "check_model_inputs", None)
@@ -109,39 +116,50 @@ class AudioWorker(BaseWorker):
             attn_implementation=attn_impl,
         )
 
-        # Stage 2: Qwen3-ASR-1.7B (native in transformers 5.16.1).
-        from transformers import pipeline  # type: ignore
+        # Stage 2: Qwen3-ASR-1.7B (optional when running inside isolated transformers 4.57.3 TTS env).
+        self.asr_model = None
+        skip_asr = os.getenv("VF_SKIP_ASR", "0").strip().lower() in {"1", "true", "yes"}
+        if not skip_asr:
+            try:
+                from transformers import pipeline  # type: ignore
 
-        self.asr_model = pipeline(
-            "automatic-speech-recognition",
-            model=str(self.asr_dir),
-            dtype=torch.bfloat16,
-            device=0,
-            return_timestamps="word",
-        )
+                self.asr_model = pipeline(
+                    "automatic-speech-recognition",
+                    model=str(self.asr_dir),
+                    dtype=torch.bfloat16,
+                    device=0,
+                    return_timestamps="word",
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Qwen3-ASR could not load in the current transformers environment (%s). "
+                    "Continuing in TTS-only mode; word timestamps will be approximated from duration.",
+                    exc,
+                )
 
     def _resolve_tts_speaker(self, requested: str) -> str:
         """Map friendly voice_style aliases to valid Qwen3-TTS CustomVoice speaker names."""
         alias_map = {
-            "professional_male_zh": "Ryan",
-            "male_zh": "Uncle_Fu",
-            "female_zh": "Vivian",
-            "warm_female_zh": "Serena",
+            "professional_male_zh": "ryan",
+            "male_zh": "uncle_fu",
+            "female_zh": "vivian",
+            "warm_female_zh": "serena",
         }
-        candidate = alias_map.get(requested, requested)
+        candidate = alias_map.get(requested.lower(), requested.lower())
         if hasattr(self.tts_model, "get_supported_speakers"):
             try:
-                supported = list(self.tts_model.get_supported_speakers() or [])
+                supported = [str(s) for s in (self.tts_model.get_supported_speakers() or [])]
                 if supported:
-                    if candidate in supported:
-                        return candidate
-                    for fallback in ("Vivian", "Ryan", "Serena"):
-                        if fallback in supported:
-                            return fallback
-                    return str(supported[0])
+                    lower_map = {s.lower(): s for s in supported}
+                    if candidate in lower_map:
+                        return lower_map[candidate]
+                    for fallback in ("vivian", "ryan", "serena"):
+                        if fallback in lower_map:
+                            return lower_map[fallback]
+                    return supported[0]
             except Exception:
                 pass
-        return candidate or "Vivian"
+        return candidate or "vivian"
 
     def validate_params(
         self,
@@ -208,22 +226,27 @@ class AudioWorker(BaseWorker):
         sf.write(str(wav_path), wav_data, int(sr))
         duration_sec = len(wav_data) / float(sr)
 
-        # Stage 2: Qwen3-ASR millisecond word-level timestamp alignment
-        asr_out = self.asr_model(str(wav_path))
-        chunks = asr_out.get("chunks") or []
-        words = []
-        for ch in chunks:
-            ts = ch.get("timestamp") or (0.0, 0.0)
-            start_ms = int(round((ts[0] or 0.0) * 1000))
-            end_ms = int(round((ts[1] or (ts[0] or 0.0)) * 1000))
-            words.append({"word": str(ch.get("text", "")).strip(), "start_ms": start_ms, "end_ms": end_ms})
-
-        ts_payload = {
-            "text": prompt.strip(),
-            "duration_ms": int(round(duration_sec * 1000)),
-            "speaker": speaker,
-            "words": words,
-        }
+        # Stage 2: Qwen3-ASR millisecond word-level timestamp alignment (or uniform fallback).
+        if self.asr_model is not None:
+            asr_out = self.asr_model(str(wav_path))
+            chunks = asr_out.get("chunks") or []
+            words = []
+            for ch in chunks:
+                ts = ch.get("timestamp") or (0.0, 0.0)
+                start_ms = int(round((ts[0] or 0.0) * 1000))
+                end_ms = int(round((ts[1] or (ts[0] or 0.0)) * 1000))
+                words.append({"word": str(ch.get("text", "")).strip(), "start_ms": start_ms, "end_ms": end_ms})
+            ts_payload = {
+                "text": prompt.strip(),
+                "duration_ms": int(round(duration_sec * 1000)),
+                "speaker": speaker,
+                "aligned": "asr",
+                "words": words,
+            }
+        else:
+            ts_payload = _build_mock_timestamps(prompt, duration_sec)
+            ts_payload["speaker"] = speaker
+            ts_payload["aligned"] = "estimated"
         ts_path.write_text(json.dumps(ts_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
         return InferenceResult(

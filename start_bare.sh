@@ -267,7 +267,13 @@ PY
     continue
   fi
 
-  CUDA_VISIBLE_DEVICES="${GPU_ID}" nohup python3 "${APP_DIR}/${WORKER_SCRIPT}" \
+  WORKER_PYTHONPATH="${PYTHONPATH}"
+  if [[ "${POOL}" == "audio" && -d "/bmcp/pydeps_tts" ]]; then
+    # Isolate transformers==4.57.3 solely for Qwen3-TTS without touching base image transformers 5.x.
+    WORKER_PYTHONPATH="/bmcp/pydeps_tts:${PYTHONPATH}"
+  fi
+
+  CUDA_VISIBLE_DEVICES="${GPU_ID}" PYTHONPATH="${WORKER_PYTHONPATH}" nohup python3 "${APP_DIR}/${WORKER_SCRIPT}" \
     --gpu-id "${GPU_ID}" \
     --pool "${POOL}" \
     >"${LOG_FILE}" 2>&1 </dev/null &
